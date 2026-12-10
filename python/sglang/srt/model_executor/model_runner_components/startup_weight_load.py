@@ -79,7 +79,7 @@ class StartupWeightLoadOptions:
     weight_loader_drop_cache_after_load: bool
     has_custom_weight_loader: bool
     enable_torch_compile: bool
-    prefetch_num_threads: int
+    prefetch_num_threads: Optional[int]
 
     @classmethod
     def from_published_config(

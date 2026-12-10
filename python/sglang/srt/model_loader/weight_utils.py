@@ -1199,7 +1199,7 @@ class CheckpointFilePrefetchHandle:
 
 def _prefetch_all_checkpoints(
     sorted_files: List[str],
-    num_threads: int = 4,
+    num_threads: Optional[int] = None,
 ) -> CheckpointFilePrefetchHandle:
     """Start prefetching checkpoint files into page cache in a background thread.
 
@@ -1218,7 +1218,7 @@ def _prefetch_all_checkpoints(
     """
     import time
 
-    if num_threads < 1:
+    if num_threads is not None and num_threads < 1:
         raise ValueError("weight loader prefetch num_threads must be >= 1")
 
     # Use node-local rank so that each node independently prefetches the
@@ -1235,6 +1235,11 @@ def _prefetch_all_checkpoints(
     else:
         local_rank = 0
         local_world_size = 1
+
+    if num_threads is None:
+        # Keep total concurrent file reads per machine near 8 so multiple
+        # worker processes do not saturate a shared filesystem.
+        num_threads = max(1, 8 // local_world_size)
 
     my_files = sorted_files[local_rank::local_world_size]
     total_for_rank = len(my_files)
@@ -1353,7 +1358,7 @@ def safetensors_weights_iterator(
     hf_weights_files: List[str],
     disable_mmap: bool = False,
     prefetch: bool = False,
-    prefetch_num_threads: int = 4,
+    prefetch_num_threads: Optional[int] = None,
     drop_cache_after_load: bool = False,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files."""
@@ -1583,7 +1588,7 @@ def buffered_multi_thread_safetensors_weights_iterator(
     max_workers: int,
     disable_mmap: bool = False,
     prefetch: bool = False,
-    prefetch_num_threads: int = 4,
+    prefetch_num_threads: Optional[int] = None,
     drop_cache_after_load: bool = False,
     max_inflight_bytes: Optional[int] = None,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:

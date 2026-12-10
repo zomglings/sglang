@@ -181,6 +181,104 @@ class TestPrefetchCheckpoints(CustomTestCase):
 
         self.assertEqual(sorted(loaded_paths), paths[1::4])
 
+    @patch("torch.distributed.is_initialized", return_value=True)
+    def test_prefetch_auto_scales_threads_by_local_world_size(self, _):
+        paths = [f"model-{i:05d}.safetensors" for i in range(16)]
+        observed_workers = []
+
+        class RecordingExecutor(_InlineExecutor):
+            def __init__(self, max_workers):
+                observed_workers.append(max_workers)
+                super().__init__(max_workers)
+
+        class FakeWorldGroup:
+            rank = 0
+            local_rank = 0
+            local_size = 0
+
+        for local_world_size, expected_threads in (
+            (1, 8),
+            (2, 4),
+            (4, 2),
+            (8, 1),
+            (16, 1),
+        ):
+            with self.subTest(local_world_size=local_world_size):
+                observed_workers.clear()
+                with (
+                    patch("threading.Thread", _InlineThread),
+                    patch("concurrent.futures.ThreadPoolExecutor", RecordingExecutor),
+                    patch("concurrent.futures.wait", side_effect=_wait_all),
+                    get_parallel().override(
+                        world_group=FakeWorldGroup(),
+                        nnodes=2,
+                        launch_world_size=2 * local_world_size,
+                    ),
+                    patch(
+                        "sglang.srt.model_loader.weight_utils._prefetch_checkpoint_file"
+                    ),
+                ):
+                    _prefetch_all_checkpoints(paths)
+
+                self.assertEqual(observed_workers, [expected_threads])
+
+    @patch("torch.distributed.is_initialized", return_value=False)
+    def test_prefetch_auto_scales_threads_when_distributed_uninitialized(self, _):
+        paths = [f"model-{i:05d}.safetensors" for i in range(4)]
+        observed_workers = []
+
+        class RecordingExecutor(_InlineExecutor):
+            def __init__(self, max_workers):
+                observed_workers.append(max_workers)
+                super().__init__(max_workers)
+
+        with (
+            patch("threading.Thread", _InlineThread),
+            patch("concurrent.futures.ThreadPoolExecutor", RecordingExecutor),
+            patch("concurrent.futures.wait", side_effect=_wait_all),
+            patch("sglang.srt.model_loader.weight_utils._prefetch_checkpoint_file"),
+        ):
+            _prefetch_all_checkpoints(paths)
+
+        self.assertEqual(observed_workers, [8])
+
+    @patch("torch.distributed.is_initialized", return_value=True)
+    def test_prefetch_respects_explicit_num_threads_and_rejects_invalid(self, _):
+        paths = [f"model-{i:05d}.safetensors" for i in range(8)]
+        observed_workers = []
+
+        class RecordingExecutor(_InlineExecutor):
+            def __init__(self, max_workers):
+                observed_workers.append(max_workers)
+                super().__init__(max_workers)
+
+        class FakeWorldGroup:
+            rank = 0
+            local_rank = 0
+            local_size = 8
+
+        with (
+            patch("threading.Thread", _InlineThread),
+            patch("concurrent.futures.ThreadPoolExecutor", RecordingExecutor),
+            patch("concurrent.futures.wait", side_effect=_wait_all),
+            get_parallel().override(
+                world_group=FakeWorldGroup(),
+                nnodes=1,
+                launch_world_size=8,
+            ),
+            patch("sglang.srt.model_loader.weight_utils._prefetch_checkpoint_file"),
+        ):
+            _prefetch_all_checkpoints(paths, num_threads=3)
+
+        self.assertEqual(observed_workers, [3])
+
+        for invalid_threads in (0, -1):
+            with (
+                self.subTest(num_threads=invalid_threads),
+                self.assertRaises(ValueError),
+            ):
+                _prefetch_all_checkpoints(paths, num_threads=invalid_threads)
+
     @patch("torch.distributed.is_initialized", return_value=False)
     def test_prefetch_handle_cancels_before_scheduling_next_shard(self, _):
         paths = [f"model-{i:05d}.safetensors" for i in range(3)]

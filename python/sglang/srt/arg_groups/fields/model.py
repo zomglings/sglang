@@ -381,8 +381,15 @@ class Model(msgspec.Struct):
         "Prefetch checkpoint files into OS page cache before loading. Each rank prefetches a fraction of the shards, reducing total network I/O on shared filesystems (NFS/Lustre) from N*checkpoint to 1*checkpoint. Recommended for models on network storage. When enabled, multi-threaded safetensors loading is disabled by default to avoid I/O oversubscription with the prefetch threads; set enable_multithread_load=true in --model-loader-extra-config to keep multi-threaded loading (e.g. on local NVMe where prefetch is a no-op).",
     ] = False
     weight_loader_prefetch_num_threads: A[
-        int, "Number of threads per rank for checkpoint prefetching (default: 4)."
-    ] = 4
+        Optional[int],
+        (
+            "Number of background threads each worker process uses to read "
+            "checkpoint files into memory before loading. Defaults to None, "
+            "which sets threads per process to max(1, 8 // local_world_size), "
+            "where local_world_size is the number of worker processes on the "
+            "same machine."
+        ),
+    ] = None
     weight_loader_drop_cache_after_load: A[
         bool, "Call posix_fadvise(DONTNEED) on each safetensors shard after loading it."
     ] = False

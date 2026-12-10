@@ -927,7 +927,7 @@ class DefaultModelLoader(BaseModelLoader):
     def start_checkpoint_prefetch(
         resolved_sources: Tuple[ResolvedSource, ...],
         *,
-        num_threads: int,
+        num_threads: Optional[int] = None,
     ) -> CheckpointFilePrefetchHandle:
         """Start CPU-only page-cache staging for already-resolved sources."""
         if not all(source.use_safetensors for source in resolved_sources):

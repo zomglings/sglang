@@ -56,6 +56,22 @@ class TestServerArgsMigratedCliMetadata(CustomTestCase):
                     200_000,
                 )
 
+    def test_weight_loader_prefetch_num_threads_default_and_override(self):
+        default_args = self.parser.parse_args(["--model", "dummy"])
+        self.assertIsNone(default_args.weight_loader_prefetch_num_threads)
+        self.assertIsNone(
+            ServerArgs.from_cli_args(default_args).weight_loader_prefetch_num_threads
+        )
+
+        override_args = self.parser.parse_args(
+            ["--model", "dummy", "--weight-loader-prefetch-num-threads", "3"]
+        )
+        self.assertEqual(override_args.weight_loader_prefetch_num_threads, 3)
+        self.assertEqual(
+            ServerArgs.from_cli_args(override_args).weight_loader_prefetch_num_threads,
+            3,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
