@@ -13,6 +13,7 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,10 +22,12 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.configs.kimi_k3 import KimiK31Config
 from sglang.srt.model_executor.runner import flashinfer_autotune as autotune
 from sglang.srt.runtime_context import (
     get_context,
     get_exec,
+    get_model,
     get_parallel,
     get_resources,
     override_platform,
@@ -144,7 +147,7 @@ class TestManagedAutotuneCache(_PublishedConfig):
         autotune.attach_flashinfer_managed_autotune_cache(self.target)
 
     def _root(self):
-        return autotune.flashinfer_managed_autotune_cache_root()
+        return autotune.flashinfer_managed_autotune_cache_root(self.target.model_config)
 
     def _entries(self):
         return sorted(self._root().glob("v2/*/entries/*.json"))
@@ -399,6 +402,328 @@ class TestManagedAutotuneCacheEligibility(_PublishedConfig):
             get_exec().moe.override(elastic_ep_backend="mooncake"),
         ):
             self.assert_managed(False)
+
+
+class QuantConfigStub:
+    def __init__(self, payload: dict):
+        self.payload = payload
+
+    def to_dict(self) -> dict:
+        return dict(self.payload)
+
+
+def make_moe_hf_config(**overrides) -> SimpleNamespace:
+    fields = {
+        "architectures": ["DeepseekV3ForCausalLM"],
+        "model_type": "deepseek_v3",
+        "hidden_size": 7168,
+        "intermediate_size": 18432,
+        "moe_intermediate_size": 2048,
+        "num_hidden_layers": 61,
+        "num_attention_heads": 128,
+        "num_key_value_heads": 128,
+        "head_dim": 128,
+        "vocab_size": 129280,
+        "n_routed_experts": 256,
+        "n_shared_experts": 1,
+        "num_experts_per_tok": 8,
+        "first_k_dense_replace": 3,
+        "moe_layer_freq": 1,
+        "q_lora_rank": 1536,
+        "kv_lora_rank": 512,
+        "qk_nope_head_dim": 128,
+        "qk_rope_head_dim": 64,
+        "v_head_dim": 128,
+        "shared_expert_intermediate_size": 2048,
+        "quantization_config": {"quant_method": "fp8", "fmt": "e4m3"},
+        "_name_or_path": "/mnt/sfs/models/rev-a",
+    }
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+def make_model_config(
+    hf_config,
+    *,
+    model_path: str = "/mnt/sfs/models/rev-a",
+    quantization: str | None = "fp8",
+    hf_text_config=None,
+    **overrides,
+) -> SimpleNamespace:
+    text_cfg = hf_text_config or getattr(hf_config, "text_config", hf_config)
+    fields = {
+        "model_path": model_path,
+        "hf_config": hf_config,
+        "quantization": quantization,
+        "hidden_size": getattr(text_cfg, "hidden_size", None),
+        "num_attention_heads": getattr(text_cfg, "num_attention_heads", None),
+        "num_key_value_heads": getattr(text_cfg, "num_key_value_heads", None),
+        "head_dim": getattr(text_cfg, "head_dim", None),
+        "vocab_size": getattr(text_cfg, "vocab_size", None),
+        "num_hidden_layers": getattr(text_cfg, "num_hidden_layers", None),
+    }
+    if hf_text_config is not None:
+        fields["hf_text_config"] = hf_text_config
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+def make_runner(model_config, *, is_draft_worker: bool = False) -> SimpleNamespace:
+    return SimpleNamespace(
+        device="cuda",
+        gpu_id=0,
+        dtype=torch.bfloat16,
+        is_draft_worker=is_draft_worker,
+        model_config=model_config,
+    )
+
+
+def make_kimi_k31_config(
+    *, model_path: str = "/mnt/sfs/models/kimi-k31-rev-a", **text_overrides
+) -> KimiK31Config:
+    text_fields = {
+        "hidden_size": 7168,
+        "intermediate_size": 18432,
+        "moe_intermediate_size": 2048,
+        "num_hidden_layers": 61,
+        "num_attention_heads": 64,
+        "num_key_value_heads": 64,
+        "vocab_size": 163840,
+        "num_experts": 384,
+        "num_experts_per_token": 8,
+        "num_shared_experts": 1,
+        "first_k_dense_replace": 1,
+        "moe_layer_freq": 1,
+        "q_lora_rank": 1536,
+        "kv_lora_rank": 512,
+        "qk_nope_head_dim": 128,
+        "qk_rope_head_dim": 64,
+        "v_head_dim": 128,
+        "routed_expert_hidden_size": 1024,
+        "linear_attn_config": {
+            "kda_layers": [1, 2, 3],
+            "full_attn_layers": [4],
+            "num_heads": 64,
+            "head_dim": 128,
+            "short_conv_kernel_size": 4,
+        },
+        "dsa_config": {
+            "dsa_layers": [4],
+            "index_topk": 2048,
+            "index_num_heads": 64,
+            "index_head_dim": 128,
+        },
+        "quantization_config": {
+            "quant_method": "fp8",
+            "weight_block_size": [128, 128],
+        },
+    }
+    text_fields.update(text_overrides)
+    return KimiK31Config(
+        architectures=["KimiK31ForConditionalGeneration"],
+        text_config=text_fields,
+        _name_or_path=model_path,
+    )
+
+
+class TestAutotuneShapeCacheKey(_PublishedConfig):
+    """Cache keys depend on model shapes and parallel layout, never checkpoint paths."""
+
+    def setUp(self):
+        super().setUp()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.cache_dir = Path(directory.name)
+        for context in (
+            autotune.envs.SGLANG_CACHE_DIR.override(str(self.cache_dir)),
+            get_parallel().override(
+                tp_size=8,
+                attn_tp_size=8,
+                pp_size=1,
+                attn_dp_size=1,
+                moe_ep_size=4,
+                moe_tp_size=2,
+                tp_rank=0,
+                pp_rank=0,
+                dp_rank=0,
+            ),
+            patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)),
+            patch.dict(
+                sys.modules, {"flashinfer": SimpleNamespace(__version__="0.7.6")}
+            ),
+        ):
+            self.enter(context)
+
+    def test_same_shapes_at_different_checkpoint_paths_share_cache_key(self):
+        cfg_a = make_model_config(
+            make_moe_hf_config(_name_or_path="/mnt/sfs/models/rev-a"),
+            model_path="/mnt/sfs/models/rev-a",
+        )
+        cfg_b = make_model_config(
+            make_moe_hf_config(_name_or_path="/mnt/sfs/models/rev-b"),
+            model_path="/mnt/sfs/models/rev-b",
+        )
+
+        fp_a = autotune.model_shape_cache_fingerprint(cfg_a)
+        fp_b = autotune.model_shape_cache_fingerprint(cfg_b)
+        self.assertTrue(fp_a.startswith("model_shape=v1|"))
+        self.assertEqual(fp_a, fp_b)
+        self.assertNotIn("rev-a", fp_a)
+        self.assertNotIn("rev-b", fp_b)
+
+        with get_model().override(model_path="/mnt/sfs/models/rev-a"):
+            path_a = autotune.flashinfer_autotune_cache_path(make_runner(cfg_a))
+            root_a = autotune.flashinfer_managed_autotune_cache_root(cfg_a)
+        with get_model().override(model_path="/mnt/sfs/models/rev-b"):
+            path_b = autotune.flashinfer_autotune_cache_path(make_runner(cfg_b))
+            root_b = autotune.flashinfer_managed_autotune_cache_root(cfg_b)
+
+        self.assertEqual(path_a, path_b)
+        self.assertEqual(root_a, root_b)
+
+    def test_shape_changes_produce_distinct_cache_keys(self):
+        base_cfg = make_model_config(make_moe_hf_config())
+        base_path = autotune.flashinfer_autotune_cache_path(make_runner(base_cfg))
+        base_root = autotune.flashinfer_managed_autotune_cache_root(base_cfg)
+
+        hf_mutations = (
+            ("hidden_size", {"hidden_size": 4096}),
+            ("intermediate_size", {"intermediate_size": 14336}),
+            ("moe_intermediate_size", {"moe_intermediate_size": 1536}),
+            ("n_routed_experts", {"n_routed_experts": 128}),
+            ("num_experts_per_tok", {"num_experts_per_tok": 6}),
+            ("head_dim", {"head_dim": 64}),
+            ("vocab_size", {"vocab_size": 151936}),
+            ("kv_lora_rank", {"kv_lora_rank": 256}),
+            (
+                "shared_expert_intermediate_size",
+                {"shared_expert_intermediate_size": 4096},
+            ),
+            ("architectures", {"architectures": ["DeepseekV4ForCausalLM"]}),
+            (
+                "quantization_config",
+                {"quantization_config": {"quant_method": "modelopt_fp4"}},
+            ),
+        )
+        for label, change in hf_mutations:
+            with self.subTest(label):
+                mutated = make_model_config(make_moe_hf_config(**change))
+                self.assertNotEqual(
+                    autotune.flashinfer_autotune_cache_path(make_runner(mutated)),
+                    base_path,
+                )
+                self.assertNotEqual(
+                    autotune.flashinfer_managed_autotune_cache_root(mutated),
+                    base_root,
+                )
+
+        with self.subTest("model_config.quantization"):
+            mutated = make_model_config(
+                make_moe_hf_config(), quantization="modelopt_fp4"
+            )
+            self.assertNotEqual(
+                autotune.flashinfer_autotune_cache_path(make_runner(mutated)),
+                base_path,
+            )
+            self.assertNotEqual(
+                autotune.flashinfer_managed_autotune_cache_root(mutated),
+                base_root,
+            )
+
+        with (
+            self.subTest("tp_size"),
+            get_parallel().override(tp_size=4, attn_tp_size=4, moe_tp_size=1),
+        ):
+            self.assertNotEqual(
+                autotune.flashinfer_autotune_cache_path(make_runner(base_cfg)),
+                base_path,
+            )
+            self.assertNotEqual(
+                autotune.flashinfer_managed_autotune_cache_root(base_cfg),
+                base_root,
+            )
+
+        with (
+            self.subTest("moe_ep_size"),
+            get_parallel().override(moe_ep_size=8, moe_tp_size=1),
+        ):
+            self.assertNotEqual(
+                autotune.flashinfer_autotune_cache_path(make_runner(base_cfg)),
+                base_path,
+            )
+            self.assertNotEqual(
+                autotune.flashinfer_managed_autotune_cache_root(base_cfg),
+                base_root,
+            )
+
+    def test_nested_text_config_kimi_k31_path_independence_and_shape_sensitivity(self):
+        kimi_a = make_kimi_k31_config(model_path="/mnt/sfs/models/kimi-k31-rev-a")
+        kimi_b = make_kimi_k31_config(model_path="/mnt/sfs/models/kimi-k31-rev-b")
+
+        cfg_a = make_model_config(kimi_a, model_path="/mnt/sfs/models/kimi-k31-rev-a")
+        cfg_b = make_model_config(
+            kimi_b,
+            model_path="/mnt/sfs/models/kimi-k31-rev-b",
+            hf_text_config=kimi_b.text_config,
+        )
+
+        # Both direct text_config unwrapping and pre-populated hf_text_config match.
+        self.assertEqual(
+            autotune.model_shape_cache_fingerprint(cfg_a),
+            autotune.model_shape_cache_fingerprint(cfg_b),
+        )
+        with get_model().override(model_path="/mnt/sfs/models/kimi-k31-rev-a"):
+            path_a = autotune.flashinfer_autotune_cache_path(make_runner(cfg_a))
+            root_a = autotune.flashinfer_managed_autotune_cache_root(cfg_a)
+        with get_model().override(model_path="/mnt/sfs/models/kimi-k31-rev-b"):
+            path_b = autotune.flashinfer_autotune_cache_path(make_runner(cfg_b))
+            root_b = autotune.flashinfer_managed_autotune_cache_root(cfg_b)
+        self.assertEqual(path_a, path_b)
+        self.assertEqual(root_a, root_b)
+
+        for label, change in (
+            ("text_config.moe_intermediate_size", {"moe_intermediate_size": 1024}),
+            ("text_config.num_experts", {"num_experts": 256}),
+            ("text_config.num_experts_per_token", {"num_experts_per_token": 6}),
+            (
+                "text_config.routed_expert_hidden_size",
+                {"routed_expert_hidden_size": 512},
+            ),
+            ("text_config.kv_lora_rank", {"kv_lora_rank": 256}),
+        ):
+            with self.subTest(label):
+                mutated = make_model_config(make_kimi_k31_config(**change))
+                self.assertNotEqual(
+                    autotune.flashinfer_autotune_cache_path(make_runner(mutated)),
+                    path_a,
+                )
+                self.assertNotEqual(
+                    autotune.flashinfer_managed_autotune_cache_root(mutated),
+                    root_a,
+                )
+
+    def test_quant_config_object_and_dict_key_order_canonicalize_identically(self):
+        cfg_dict = make_model_config(
+            make_moe_hf_config(
+                quantization_config={"fmt": "e4m3", "quant_method": "fp8"}
+            )
+        )
+        cfg_obj = make_model_config(
+            make_moe_hf_config(
+                quantization_config=QuantConfigStub(
+                    {"quant_method": "fp8", "fmt": "e4m3"}
+                )
+            )
+        )
+        self.assertEqual(
+            autotune.model_shape_cache_fingerprint(cfg_dict),
+            autotune.model_shape_cache_fingerprint(cfg_obj),
+        )
+
+    def test_unserializable_config_field_raises_type_error(self):
+        bad_cfg = make_model_config(make_moe_hf_config(quantization_config=object()))
+        with self.assertRaises(TypeError):
+            autotune.model_shape_cache_fingerprint(bad_cfg)
 
 
 if __name__ == "__main__":

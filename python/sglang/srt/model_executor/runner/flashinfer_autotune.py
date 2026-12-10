@@ -15,10 +15,13 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import enum
 import functools
 import hashlib
+import json
 import logging
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional
 
@@ -43,6 +46,7 @@ from sglang.srt.utils import empty_context, log_info_on_rank0
 from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 
 if TYPE_CHECKING:
+    from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.distributed.parallel_state import GroupCoordinator
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.model_executor.runner.base_runner import BaseRunner
@@ -194,6 +198,178 @@ def flashinfer_tactics_cache_for_persistence(
     return str(flashinfer_autotune_cache_path(mr))
 
 
+HF_SHAPE_CONFIG_FIELDS = (
+    "compression_config",
+    "dsa_config",
+    "first_k_dense_replace",
+    "full_attention_interval",
+    "hc_mult",
+    "head_dim",
+    "hidden_size",
+    "index_head_dim",
+    "index_n_heads",
+    "index_topk",
+    "intermediate_size",
+    "kv_lora_rank",
+    "linear_attn_config",
+    "mla_use_nope",
+    "mla_use_output_gate",
+    "moe_intermediate_size",
+    "moe_layer_freq",
+    "moe_num_experts",
+    "moe_shared_expert_intermediate_size",
+    "moe_topk",
+    "multi_query_group_num",
+    "n_group",
+    "n_head_kv",
+    "n_routed_experts",
+    "n_shared_experts",
+    "num_attention_groups",
+    "num_attention_heads",
+    "num_expert_group",
+    "num_experts",
+    "num_experts_per_tok",
+    "num_experts_per_token",
+    "num_hidden_layers",
+    "num_key_value_heads",
+    "num_kv_heads",
+    "num_local_experts",
+    "num_nextn_predict_layers",
+    "num_shared_experts",
+    "padded_vocab_size",
+    "q_lora_rank",
+    "qk_nope_head_dim",
+    "qk_rope_head_dim",
+    "quantization_config",
+    "routed_expert_hidden_size",
+    "shared_expert_intermediate_size",
+    "swa_head_dim",
+    "swa_kv_lora_rank",
+    "swa_num_key_value_heads",
+    "swa_qk_rope_head_dim",
+    "swa_v_head_dim",
+    "topk_group",
+    "v_head_dim",
+    "vision_vocab_size",
+    "vocab_size",
+)
+
+MODEL_SHAPE_CONFIG_FIELDS = (
+    "hc_hidden_size",
+    "head_dim",
+    "hf_quant_config",
+    "hidden_size",
+    "is_fp4_experts",
+    "kv_lora_rank",
+    "num_attention_heads",
+    "num_hidden_layers",
+    "num_key_value_heads",
+    "nvfp4_moe_meta",
+    "qk_nope_head_dim",
+    "qk_rope_head_dim",
+    "quantization",
+    "v_head_dim",
+    "vocab_size",
+)
+
+
+def read_config_field(config: object, field: str) -> object:
+    if isinstance(config, Mapping):
+        return config.get(field)
+    return getattr(config, field, None)
+
+
+def resolve_shape_text_config(model_config: object) -> object:
+    """Return the language-model sub-config when present, else the top-level config."""
+    hf_text_config = getattr(model_config, "hf_text_config", None)
+    if hf_text_config is not None:
+        return hf_text_config
+    hf_config = getattr(model_config, "hf_config", None)
+    if hf_config is None:
+        return None
+    for attr in ("thinker_config", "llm_config", "language_config", "text_config"):
+        sub_config = read_config_field(hf_config, attr)
+        if sub_config is not None:
+            if attr == "thinker_config":
+                nested_text = read_config_field(sub_config, "text_config")
+                if nested_text is not None:
+                    return nested_text
+            return sub_config
+    return hf_config
+
+
+def canonicalize_cache_value(value: object) -> object:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, enum.Enum):
+        return canonicalize_cache_value(value.value)
+    if isinstance(value, torch.dtype):
+        return str(value)
+    if isinstance(value, Mapping):
+        return {
+            str(key): canonicalize_cache_value(val)
+            for key, val in sorted(value.items(), key=lambda item: str(item[0]))
+        }
+    if isinstance(value, (list, tuple)):
+        return [canonicalize_cache_value(item) for item in value]
+    if isinstance(value, (set, frozenset)):
+        canonical_items = [canonicalize_cache_value(item) for item in value]
+        return sorted(
+            canonical_items,
+            key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":")),
+        )
+    if hasattr(value, "to_dict") and callable(value.to_dict):
+        return canonicalize_cache_value(value.to_dict())
+    raise TypeError(
+        f"Unsupported value type for autotune cache fingerprint: {type(value).__name__}"
+    )
+
+
+def model_shape_cache_fingerprint(model_config: ModelConfig) -> str:
+    """Return a sorted key-value signature of shape-defining model config fields.
+
+    Uses model dimensions and layout instead of checkpoint paths so moving or
+    renaming a checkpoint with identical kernel shapes keeps its autotune cache.
+    """
+    hf_config = getattr(model_config, "hf_config", None)
+    text_config = resolve_shape_text_config(model_config)
+    entries: dict[str, object] = {
+        "hf.config_class": type(hf_config).__name__,
+    }
+    if hf_config is not None:
+        for field in ("model_type", "architectures"):
+            value = read_config_field(hf_config, field)
+            if value is not None:
+                entries[f"hf.{field}"] = canonicalize_cache_value(value)
+        if text_config is not None and text_config is not hf_config:
+            entries["hf.text_config_class"] = type(text_config).__name__
+            for field in ("model_type", "architectures"):
+                value = read_config_field(text_config, field)
+                if value is not None:
+                    entries[f"hf.text_{field}"] = canonicalize_cache_value(value)
+        for field in HF_SHAPE_CONFIG_FIELDS:
+            value = (
+                read_config_field(text_config, field)
+                if text_config is not None
+                else None
+            )
+            if value is None and text_config is not hf_config:
+                value = read_config_field(hf_config, field)
+            if value is not None:
+                entries[f"hf.{field}"] = canonicalize_cache_value(value)
+    for field in MODEL_SHAPE_CONFIG_FIELDS:
+        value = getattr(model_config, field, None)
+        if value is not None:
+            entries[f"model.{field}"] = canonicalize_cache_value(value)
+
+    # Version token separates shape-keyed caches from older path-keyed caches.
+    parts = ["model_shape=v1"]
+    for key in sorted(entries):
+        serialized = json.dumps(entries[key], sort_keys=True, separators=(",", ":"))
+        parts.append(f"{key}={serialized}")
+    return "|".join(parts)
+
+
 def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
     import flashinfer
 
@@ -203,7 +379,7 @@ def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
     flashinfer_version = getattr(flashinfer, "__version__", "unknown")
 
     model_key_parts = [
-        str(get_model().model_path),
+        model_shape_cache_fingerprint(mr.model_config),
         str(mr.dtype),
         # The served model's method: a draft adds its own below.
         str(target_model_quantization()),
@@ -212,7 +388,6 @@ def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
         str(get_parallel().pp_size),
         str(get_parallel().attn_dp_size),
         str(get_parallel().moe_ep_size),
-        str(mr.model_config.hf_config.__class__.__name__),
     ]
     # Retune caches created before FlashInfer's default tactic joined the race.
     model_key_parts.append("candidate_selection=v2_default")
@@ -295,7 +470,7 @@ def _managed_cache_covers_multi_rank() -> bool:
     )
 
 
-def flashinfer_managed_autotune_cache_root() -> Path:
+def flashinfer_managed_autotune_cache_root(model_config: ModelConfig) -> Path:
     """This rank's store in the parallel layout in scope. Runners attach and tune
     through ``_process_managed_cache_root``, which a draft's narrower scope can't
     change."""
@@ -305,7 +480,7 @@ def flashinfer_managed_autotune_cache_root() -> Path:
             # FlashInfer keys its version and the GPU below the root. A single
             # rank adds no rank, so data-parallel replicas share one store; each
             # rank of a multi-rank deployment gets its own (below).
-            str(get_model().model_path),
+            model_shape_cache_fingerprint(model_config),
             str(get_model().dtype),
             str(target_model_quantization()),
             str(get_exec().moe.moe_runner_backend),
@@ -347,7 +522,7 @@ def _process_managed_cache_root(model_runner: ModelRunner) -> Optional[Path]:
     resources = get_resources()
     if not model_runner.is_draft_worker or resources.flashinfer_autotune_root is None:
         resources.flashinfer_autotune_root = (
-            flashinfer_managed_autotune_cache_root()
+            flashinfer_managed_autotune_cache_root(model_runner.model_config)
             if uses_flashinfer_managed_autotune_cache()
             else False
         )
