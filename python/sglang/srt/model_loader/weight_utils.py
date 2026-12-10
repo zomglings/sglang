@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import struct
+import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -35,6 +36,7 @@ from typing import (
 import filelock
 import huggingface_hub.constants
 import numpy as np
+import psutil
 import safetensors.torch
 import torch
 from huggingface_hub import (
@@ -1135,6 +1137,110 @@ def np_cache_weights_iterator(
         yield name, torch.from_numpy(param)
 
 
+AUTO_PREFETCH_MAX_RAM_PERCENT = 85
+
+SHARED_FILESYSTEM_TYPES = frozenset(
+    {
+        "nfs",
+        "nfs4",
+        "lustre",
+        "virtiofs",
+        "ceph",
+        "gpfs",
+        "wekafs",
+        "beegfs",
+        "glusterfs",
+        "cifs",
+        "smb3",
+        "9p",
+    }
+)
+
+
+def detect_filesystem_type(file_path: str) -> str:
+    """Return the mounted filesystem type for file_path on Linux, or '' elsewhere."""
+    if sys.platform != "linux":
+        return ""
+
+    real_path = os.path.realpath(file_path)
+    best_mount_len = -1
+    best_fs_type = ""
+    with open("/proc/mounts", encoding="utf-8") as mounts_file:
+        for line in mounts_file:
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            # Linux /proc/mounts encodes spaces and special characters as 3-digit octal escapes.
+            mount_point = re.sub(
+                r"\\([0-7]{3})",
+                lambda match: chr(int(match.group(1), 8)),
+                parts[1],
+            )
+            norm_mount = mount_point.rstrip("/") or "/"
+            matches = (
+                (norm_mount == "/" and real_path.startswith("/"))
+                or real_path == norm_mount
+                or real_path.startswith(norm_mount + "/")
+            )
+            # Use >= so a later mount stacked on the same path (e.g. overlay over rootfs) wins.
+            if matches and len(norm_mount) >= best_mount_len:
+                best_mount_len = len(norm_mount)
+                best_fs_type = parts[2]
+    return best_fs_type
+
+
+def is_shared_filesystem_type(fs_type: str) -> bool:
+    """Return True if fs_type is a shared, virtualized, or FUSE (userspace) filesystem."""
+    normalized = fs_type.lower()
+    return (
+        normalized in SHARED_FILESYSTEM_TYPES
+        or normalized == "fuse"
+        or normalized.startswith("fuse.")
+    )
+
+
+def get_local_world_size() -> int:
+    """Return the number of distributed worker processes on this host."""
+    if not torch.distributed.is_initialized():
+        return 1
+    parallel = get_parallel()
+    world_group = parallel.world_group
+    # Only the CPU backend sets LOCAL_SIZE; otherwise divide ranks across nodes.
+    return world_group.local_size or (parallel.launch_world_size // parallel.nnodes)
+
+
+def should_auto_prefetch_checkpoints(files: List[str]) -> bool:
+    """Decide whether to enable background page-cache prefetch automatically.
+
+    Enables prefetch when total checkpoint bytes are at most 85% of available
+    host RAM and either the first file sits on a shared or virtualized
+    filesystem or multiple worker processes run on this host.
+    """
+    if not files:
+        return False
+
+    fs_type = detect_filesystem_type(files[0])
+    is_shared_fs = is_shared_filesystem_type(fs_type)
+    local_world_size = get_local_world_size()
+    if not is_shared_fs and local_world_size <= 1:
+        return False
+
+    total_bytes = sum(os.path.getsize(path) for path in files)
+    available_ram = psutil.virtual_memory().available
+    fits_in_ram = total_bytes * 100 <= available_ram * AUTO_PREFETCH_MAX_RAM_PERCENT
+    logger.debug(
+        "Auto checkpoint prefetch check: fs_type=%r shared_fs=%s "
+        "local_world_size=%d checkpoint_bytes=%d available_ram=%d enabled=%s",
+        fs_type,
+        is_shared_fs,
+        local_world_size,
+        total_bytes,
+        available_ram,
+        fits_in_ram,
+    )
+    return fits_in_ram
+
+
 def _prefetch_checkpoint_file(
     file_path: str,
     cancel_event: Optional[threading.Event] = None,
@@ -1224,17 +1330,12 @@ def _prefetch_all_checkpoints(
     # Use node-local rank so that each node independently prefetches the
     # full checkpoint into its own page cache. Global rank would split files
     # across nodes, but page cache is not shared across nodes.
+    local_world_size = get_local_world_size()
     if torch.distributed.is_initialized():
-        world_group = get_parallel().world_group
-        # Only the CPU backend sets LOCAL_SIZE; otherwise use ranks per node.
-        local_world_size = world_group.local_size or (
-            get_parallel().launch_world_size // get_parallel().nnodes
-        )
         # Ranks are numbered node by node, so this is the rank's index on its node.
-        local_rank = world_group.rank % local_world_size
+        local_rank = get_parallel().world_group.rank % local_world_size
     else:
         local_rank = 0
-        local_world_size = 1
 
     my_files = sorted_files[local_rank::local_world_size]
     total_for_rank = len(my_files)

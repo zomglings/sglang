@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 from types import MappingProxyType
 from typing import (
     Dict,
@@ -377,9 +378,26 @@ class Model(msgspec.Struct):
         "Disable mmap while loading weight using safetensors.",
     ] = False
     weight_loader_prefetch_checkpoints: A[
-        bool,
-        "Prefetch checkpoint files into OS page cache before loading. Each rank prefetches a fraction of the shards, reducing total network I/O on shared filesystems (NFS/Lustre) from N*checkpoint to 1*checkpoint. Recommended for models on network storage. When enabled, multi-threaded safetensors loading is disabled by default to avoid I/O oversubscription with the prefetch threads; set enable_multithread_load=true in --model-loader-extra-config to keep multi-threaded loading (e.g. on local NVMe where prefetch is a no-op).",
-    ] = False
+        Optional[bool],
+        Arg(
+            help=(
+                "Read checkpoint files into the operating system page cache "
+                "before loading weights. Each worker process on a host reads a "
+                "separate share of the files in a background thread, cutting "
+                "duplicate reads on shared storage. Defaults to automatic "
+                "selection: enabled when the checkpoint fits in 85% of available "
+                "host RAM and either sits on a shared or virtualized filesystem "
+                "or runs with multiple worker processes on the host. Pass "
+                "--weight-loader-prefetch-checkpoints to force on or "
+                "--no-weight-loader-prefetch-checkpoints to force off. When "
+                "prefetching is active, multi-threaded safetensors loading turns "
+                "off by default to avoid competing reads; set "
+                "enable_multithread_load=true in --model-loader-extra-config to "
+                "keep it on."
+            ),
+            action=argparse.BooleanOptionalAction,
+        ),
+    ] = None
     weight_loader_prefetch_num_threads: A[
         int, "Number of threads per rank for checkpoint prefetching (default: 4)."
     ] = 4
