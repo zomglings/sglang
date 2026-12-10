@@ -475,6 +475,23 @@ def _validate_default_loader_extra_config(
         )
 
 
+def resolve_default_multithread_workers(default_num_threads: int) -> int:
+    """Return the default worker thread count per process for multithreaded loading.
+
+    Divides ``default_num_threads`` by the number of distributed processes (ranks)
+    on this node so total concurrent checkpoint readers on a node stay bounded.
+    """
+    if torch.distributed.is_initialized():
+        parallel = get_parallel()
+        # Only the CPU backend sets LOCAL_SIZE; otherwise compute ranks per node.
+        local_world_size = parallel.world_group.local_size or (
+            parallel.launch_world_size // parallel.nnodes
+        )
+    else:
+        local_world_size = 1
+    return max(1, default_num_threads // local_world_size)
+
+
 class DefaultModelLoader(BaseModelLoader):
     """Model loader that can load different file types from disk."""
 
@@ -799,11 +816,14 @@ class DefaultModelLoader(BaseModelLoader):
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
                 )
             elif use_multithread:
+                max_workers = (
+                    extra_config["num_threads"]
+                    if "num_threads" in extra_config
+                    else resolve_default_multithread_workers(self.DEFAULT_NUM_THREADS)
+                )
                 weights_iterator = buffered_multi_thread_safetensors_weights_iterator(
                     hf_weights_files,
-                    max_workers=extra_config.get(
-                        "num_threads", self.DEFAULT_NUM_THREADS
-                    ),
+                    max_workers=max_workers,
                     disable_mmap=weight_loader_disable_mmap,
                     prefetch=start_iterator_prefetch,
                     prefetch_num_threads=prefetch_num_threads,
@@ -831,11 +851,14 @@ class DefaultModelLoader(BaseModelLoader):
                         "max_inflight_bytes applies to safetensors checkpoints "
                         "only; ignored for .bin weights."
                     )
+                max_workers = (
+                    extra_config["num_threads"]
+                    if "num_threads" in extra_config
+                    else resolve_default_multithread_workers(self.DEFAULT_NUM_THREADS)
+                )
                 weights_iterator = multi_thread_pt_weights_iterator(
                     hf_weights_files,
-                    max_workers=extra_config.get(
-                        "num_threads", self.DEFAULT_NUM_THREADS
-                    ),
+                    max_workers=max_workers,
                 )
             else:
                 weights_iterator = pt_weights_iterator(hf_weights_files)

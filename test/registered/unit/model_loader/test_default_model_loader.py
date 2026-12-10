@@ -11,7 +11,12 @@ import torch
 
 import sglang.srt.model_loader.loader as loader_mod
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
-from sglang.srt.model_loader.loader import DefaultModelLoader, ModelOptModelLoader
+from sglang.srt.model_loader.loader import (
+    DefaultModelLoader,
+    ModelOptModelLoader,
+    resolve_default_multithread_workers,
+)
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -120,6 +125,142 @@ class TestDefaultModelLoader(CustomTestCase):
                     startup_prefetch_started=True,
                     startup_prefetch_active=True,
                 )
+
+    def test_resolve_default_multithread_workers_scales_by_local_world_size(self):
+        default_threads = DefaultModelLoader.DEFAULT_NUM_THREADS
+        self.assertEqual(default_threads, 8)
+
+        with patch("torch.distributed.is_initialized", return_value=False):
+            self.assertEqual(resolve_default_multithread_workers(default_threads), 8)
+
+        with patch("torch.distributed.is_initialized", return_value=True):
+            for launch_world_size, nnodes, expected in (
+                (1, 1, 8),
+                (2, 1, 4),
+                (4, 1, 2),
+                (8, 1, 1),
+                (16, 2, 1),
+                (16, 1, 1),
+            ):
+                with (
+                    self.subTest(launch_world_size=launch_world_size, nnodes=nnodes),
+                    get_parallel().override(
+                        world_group=SimpleNamespace(local_size=0),
+                        launch_world_size=launch_world_size,
+                        nnodes=nnodes,
+                    ),
+                ):
+                    self.assertEqual(
+                        resolve_default_multithread_workers(default_threads),
+                        expected,
+                    )
+
+            for local_size, expected in ((1, 8), (2, 4), (4, 2), (8, 1), (16, 1)):
+                with (
+                    self.subTest(local_size=local_size),
+                    get_parallel().override(
+                        world_group=SimpleNamespace(local_size=local_size),
+                        launch_world_size=1,
+                        nnodes=1,
+                    ),
+                ):
+                    self.assertEqual(
+                        resolve_default_multithread_workers(default_threads),
+                        expected,
+                    )
+
+    def test_multithread_loader_scales_default_workers_and_honors_override(self):
+        model_ctx = SimpleNamespace(
+            weight_loader_disable_mmap=False,
+            weight_loader_prefetch_checkpoints=False,
+            weight_loader_prefetch_num_threads=4,
+            weight_loader_drop_cache_after_load=False,
+        )
+
+        for use_safetensors, iterator_attr in (
+            (True, "buffered_multi_thread_safetensors_weights_iterator"),
+            (False, "multi_thread_pt_weights_iterator"),
+        ):
+            source = DefaultModelLoader.Source("dummy", None)
+            weight_file = "model.safetensors" if use_safetensors else "model.pt"
+            resolved_source = DefaultModelLoader.ResolvedSource(
+                source=source,
+                hf_folder="/dummy",
+                weight_files=(weight_file,),
+                use_safetensors=use_safetensors,
+            )
+
+            with (
+                self.subTest(use_safetensors=use_safetensors, distributed=False),
+                patch.object(loader_mod, "get_model", return_value=model_ctx),
+                patch("torch.distributed.is_initialized", return_value=False),
+                patch.object(
+                    loader_mod, iterator_attr, return_value=iter(())
+                ) as mock_iter,
+            ):
+                loader = DefaultModelLoader(LoadConfig())
+                list(
+                    loader._get_weights_iterator(
+                        source, resolved_source=resolved_source
+                    )
+                )
+                self.assertEqual(mock_iter.call_args.kwargs["max_workers"], 8)
+
+            for local_world_size, expected_workers in (
+                (1, 8),
+                (2, 4),
+                (4, 2),
+                (8, 1),
+                (16, 1),
+            ):
+                with (
+                    self.subTest(
+                        use_safetensors=use_safetensors,
+                        local_world_size=local_world_size,
+                    ),
+                    patch.object(loader_mod, "get_model", return_value=model_ctx),
+                    patch("torch.distributed.is_initialized", return_value=True),
+                    get_parallel().override(
+                        world_group=SimpleNamespace(local_size=0),
+                        launch_world_size=local_world_size,
+                        nnodes=1,
+                    ),
+                    patch.object(
+                        loader_mod, iterator_attr, return_value=iter(())
+                    ) as mock_iter,
+                ):
+                    loader = DefaultModelLoader(LoadConfig())
+                    list(
+                        loader._get_weights_iterator(
+                            source, resolved_source=resolved_source
+                        )
+                    )
+                    self.assertEqual(
+                        mock_iter.call_args.kwargs["max_workers"], expected_workers
+                    )
+
+            with (
+                self.subTest(use_safetensors=use_safetensors, explicit_override=6),
+                patch.object(loader_mod, "get_model", return_value=model_ctx),
+                patch("torch.distributed.is_initialized", return_value=True),
+                get_parallel().override(
+                    world_group=SimpleNamespace(local_size=0),
+                    launch_world_size=8,
+                    nnodes=1,
+                ),
+                patch.object(
+                    loader_mod, iterator_attr, return_value=iter(())
+                ) as mock_iter,
+            ):
+                loader = DefaultModelLoader(
+                    LoadConfig(model_loader_extra_config={"num_threads": 6})
+                )
+                list(
+                    loader._get_weights_iterator(
+                        source, resolved_source=resolved_source
+                    )
+                )
+                self.assertEqual(mock_iter.call_args.kwargs["max_workers"], 6)
 
 
 class TestModelOptLoaderSelection(CustomTestCase):
