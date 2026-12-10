@@ -56,6 +56,19 @@ class TestServerArgsMigratedCliMetadata(CustomTestCase):
                     200_000,
                 )
 
+    def test_weight_loader_prefetch_checkpoints_default_none_and_overrides(self):
+        for flags, expected in (
+            ([], None),
+            (["--weight-loader-prefetch-checkpoints"], True),
+            (["--no-weight-loader-prefetch-checkpoints"], False),
+        ):
+            with self.subTest(flags=flags):
+                args = self.parser.parse_args(["--model", "dummy", *flags])
+                self.assertIs(
+                    ServerArgs.from_cli_args(args).weight_loader_prefetch_checkpoints,
+                    expected,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

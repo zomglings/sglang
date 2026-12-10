@@ -5,7 +5,6 @@ Verifies that weights loaded with prefetch enabled are bit-identical
 to weights loaded without prefetch.
 """
 
-import argparse
 import os
 import tempfile
 import threading
@@ -30,7 +29,6 @@ from sglang.srt.model_loader.weight_utils import (
     should_auto_prefetch_checkpoints,
 )
 from sglang.srt.runtime_context import get_context, get_parallel
-from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -373,7 +371,7 @@ class TestPrefetchCheckpoints(CustomTestCase):
 
 
 class TestAutoPrefetchCheckpoints(CustomTestCase):
-    """Verify automatic checkpoint prefetch detection and CLI overrides."""
+    """Verify automatic checkpoint prefetch detection and loader overrides."""
 
     SAMPLE_MOUNTS = "\n".join(
         [
@@ -535,21 +533,6 @@ class TestAutoPrefetchCheckpoints(CustomTestCase):
             self.assertFalse(
                 should_auto_prefetch_checkpoints(["/local/model.safetensors"])
             )
-
-    def test_cli_flags_default_none_and_explicit_overrides(self):
-        parser = argparse.ArgumentParser()
-        ServerArgs.add_cli_args(parser)
-
-        cases = (
-            ([], None),
-            (["--weight-loader-prefetch-checkpoints"], True),
-            (["--no-weight-loader-prefetch-checkpoints"], False),
-        )
-        for flags, expected in cases:
-            with self.subTest(flags=flags):
-                args = parser.parse_args(["--model", "dummy", *flags])
-                server_args = ServerArgs.from_cli_args(args)
-                self.assertIs(server_args.weight_loader_prefetch_checkpoints, expected)
 
     def test_loader_auto_and_explicit_prefetch_selection(self):
         loader = DefaultModelLoader(LoadConfig(load_format=LoadFormat.AUTO))
